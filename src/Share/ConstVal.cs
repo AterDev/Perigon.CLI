@@ -72,6 +72,7 @@ public static class ConstVal
     public const string ModulesZip = "modules.zip";
     public const string AppSettingJson = "appsettings.json";
     public const string AppSettingDevelopmentJson = "appsettings.Development.json";
+    public const string FrontendMenusFile = "menus.json";
 
     public const string SolutionExtension = ".sln";
     public const string SolutionXMLExtension = ".slnx";
@@ -130,6 +131,11 @@ public static class PathConst
         ConstVal.SrcDir,
         "app",
         "modules"
+    );
+    public static readonly string FrontendMenusPath = Path.Combine(
+        ConstVal.SrcDir,
+        "assets",
+        ConstVal.FrontendMenusFile
     );
     public static readonly string AterPath = Path.Combine(ConstVal.SrcDir, ConstVal.PerigonDir);
     public static readonly string PromptPath = Path.Combine(".github", "prompts");

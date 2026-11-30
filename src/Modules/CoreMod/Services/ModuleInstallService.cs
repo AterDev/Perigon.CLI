@@ -3,6 +3,7 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using System.IO.Compression;
+using System.Text.Json.Nodes;
 
 namespace CoreMod.Services;
 
@@ -529,10 +530,17 @@ public class ModuleInstallService(
                 return null;
             }
 
+            string? frontendProjectPath = null;
             string? frontendModulesTargetDir = null;
             if (!string.IsNullOrWhiteSpace(metadata.Frontend) && !string.IsNullOrWhiteSpace(frontPath))
             {
-                frontendModulesTargetDir = ResolveFrontendModulesPath(frontPath);
+                frontendProjectPath = ResolveFrontendProjectPath(frontPath);
+                if (frontendProjectPath == null)
+                {
+                    return null;
+                }
+
+                frontendModulesTargetDir = ResolveFrontendModulesPath(frontendProjectPath);
                 if (frontendModulesTargetDir == null)
                 {
                     return null;
@@ -547,6 +555,13 @@ public class ModuleInstallService(
                 return null;
             }
 
+            ModuleLocalizationService.Install(
+                tempDir,
+                _projectContext.SolutionPath!,
+                metadata.ModuleName,
+                frontendProjectPath
+            );
+
             // Install Entity files
             var entitySourceDir = Path.Combine(tempDir, ConstVal.EntityName, metadata.ModuleName);
             if (Directory.Exists(entitySourceDir))
@@ -555,7 +570,7 @@ public class ModuleInstallService(
                     _projectContext.EntityPath!,
                     metadata.ModuleName
                 );
-                CopyDirectory(entitySourceDir, entityTargetDir);
+                CopyDirectory(entitySourceDir, entityTargetDir, overwrite: false);
             }
 
             // Install Module files
@@ -566,7 +581,7 @@ public class ModuleInstallService(
                     _projectContext.ModulesPath!,
                     metadata.ModuleName
                 );
-                CopyDirectory(moduleSourceDir, moduleTargetDir);
+                CopyDirectory(moduleSourceDir, moduleTargetDir, overwrite: false);
             }
 
             // Install service API files
@@ -579,7 +594,7 @@ public class ModuleInstallService(
                     apiDirectory,
                     metadata.ModuleName
                 );
-                CopyDirectory(apiSourceDir, apiTargetDir);
+                CopyDirectory(apiSourceDir, apiTargetDir, overwrite: false);
             }
 
             // Install the host-side demand implementation scaffold. Demand files are
@@ -617,9 +632,26 @@ public class ModuleInstallService(
                         CopyDirectory(
                             sourceDir,
                             targetDir,
-                            overwrite: !string.Equals(directoryName, "share", StringComparison.OrdinalIgnoreCase)
+                            overwrite: false
                         );
                     }
+                }
+
+                var frontendMenusSourcePath = Path.Combine(
+                    tempDir,
+                    ConstVal.FrontendDir,
+                    ConstVal.FrontendMenusFile
+                );
+                if (File.Exists(frontendMenusSourcePath) && frontendProjectPath != null)
+                {
+                    var frontendMenusTargetPath = Path.Combine(
+                        frontendProjectPath,
+                        PathConst.FrontendMenusPath
+                    );
+                    await MergeFrontendMenusAsync(
+                        frontendMenusSourcePath,
+                        frontendMenusTargetPath
+                    );
                 }
             }
 
@@ -638,7 +670,7 @@ public class ModuleInstallService(
     /// <summary>
     /// Resolve the frontend project root to its Angular-style app/modules directory.
     /// </summary>
-    private string? ResolveFrontendModulesPath(string frontPath)
+    private string? ResolveFrontendProjectPath(string frontPath)
     {
         var frontendProjectPath = Path.IsPathRooted(frontPath)
             ? Path.GetFullPath(frontPath)
@@ -656,6 +688,14 @@ public class ModuleInstallService(
             return null;
         }
 
+        return frontendProjectPath;
+    }
+
+    /// <summary>
+    /// Resolve the Angular-style app/modules directory within a frontend project.
+    /// </summary>
+    private string? ResolveFrontendModulesPath(string frontendProjectPath)
+    {
         var frontendModulesPath = Path.Combine(
             frontendProjectPath,
             PathConst.FrontendModulesPath
@@ -669,6 +709,102 @@ public class ModuleInstallService(
         }
 
         return frontendModulesPath;
+    }
+
+    private static async Task MergeFrontendMenusAsync(
+        string sourcePath,
+        string targetPath
+    )
+    {
+        var sourceMenus = await ReadFrontendMenusAsync(sourcePath);
+        var targetMenus = File.Exists(targetPath)
+            ? await ReadFrontendMenusAsync(targetPath)
+            : new JsonArray();
+
+        if (!MergeFrontendMenuNodes(targetMenus, sourceMenus))
+        {
+            return;
+        }
+
+        var targetDirectory = Path.GetDirectoryName(targetPath);
+        if (!string.IsNullOrEmpty(targetDirectory))
+        {
+            Directory.CreateDirectory(targetDirectory);
+        }
+
+        var options = new JsonSerializerOptions { WriteIndented = true };
+        await File.WriteAllTextAsync(targetPath, targetMenus.ToJsonString(options) + Environment.NewLine);
+    }
+
+    private static async Task<JsonArray> ReadFrontendMenusAsync(string path)
+    {
+        var content = await File.ReadAllTextAsync(path);
+        return JsonNode.Parse(content) as JsonArray
+            ?? throw new InvalidDataException($"Frontend menu configuration must be a JSON array: {path}");
+    }
+
+    private static bool MergeFrontendMenuNodes(JsonArray targetMenus, JsonArray sourceMenus)
+    {
+        var changed = false;
+        foreach (var sourceNode in sourceMenus)
+        {
+            if (sourceNode is not JsonObject sourceMenu)
+            {
+                throw new InvalidDataException("Frontend menu entries must be JSON objects.");
+            }
+
+            var accessCode = GetMenuAccessCode(sourceMenu);
+            if (string.IsNullOrWhiteSpace(accessCode))
+            {
+                throw new InvalidDataException("Frontend menu entries must include an accessCode.");
+            }
+
+            var existingMenu = targetMenus
+                .OfType<JsonObject>()
+                .FirstOrDefault(menu => string.Equals(
+                    GetMenuAccessCode(menu),
+                    accessCode,
+                    StringComparison.Ordinal
+                ));
+            if (existingMenu == null)
+            {
+                targetMenus.Add(sourceMenu.DeepClone());
+                changed = true;
+                continue;
+            }
+
+            if (sourceMenu["children"] is not JsonArray sourceChildren || sourceChildren.Count == 0)
+            {
+                continue;
+            }
+
+            if (existingMenu["children"] is not JsonArray targetChildren)
+            {
+                if (existingMenu["children"] != null)
+                {
+                    throw new InvalidDataException(
+                        $"Frontend menu children must be a JSON array for accessCode '{accessCode}'."
+                    );
+                }
+
+                targetChildren = new JsonArray();
+                existingMenu["children"] = targetChildren;
+                changed = true;
+            }
+
+            changed |= MergeFrontendMenuNodes(targetChildren, sourceChildren);
+        }
+
+        return changed;
+    }
+
+    private static string? GetMenuAccessCode(JsonObject menu)
+    {
+        return menu.TryGetPropertyValue("accessCode", out var accessCodeNode)
+                && accessCodeNode is JsonValue accessCodeValue
+                && accessCodeValue.TryGetValue<string>(out var accessCode)
+            ? accessCode
+            : null;
     }
 
     private static bool IsPathWithin(string rootPath, string candidatePath)
@@ -692,7 +828,7 @@ public class ModuleInstallService(
     /// <summary>
     /// Copy directory recursively
     /// </summary>
-    private void CopyDirectory(string sourceDir, string targetDir, bool overwrite = true)
+    private void CopyDirectory(string sourceDir, string targetDir, bool overwrite = false)
     {
         // Create target directory
         Directory.CreateDirectory(targetDir);

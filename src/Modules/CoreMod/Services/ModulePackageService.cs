@@ -388,81 +388,118 @@ public class ModulePackageService(
         }
 
         var packagePath = Path.Combine(packagesDir, $"{moduleName}.zip");
+        var temporaryPackagePath = Path.Combine(
+            packagesDir,
+            $".{moduleName}.{Guid.NewGuid():N}.tmp.zip"
+        );
 
-        // Delete existing package
-        if (File.Exists(packagePath))
+        try
         {
-            File.Delete(packagePath);
+            using (var archive = ZipFile.Open(temporaryPackagePath, ZipArchiveMode.Create))
+            {
+                if (frontendPath != null)
+                {
+                    metadata.Frontend = await GetFrontendTypeAsync(frontendPath);
+                }
+
+                // Add metadata
+                var metadataEntry = archive.CreateEntry("metadata.json");
+                using (var writer = new StreamWriter(metadataEntry.Open()))
+                {
+                    var json = JsonSerializer.Serialize(
+                        metadata,
+                        PerigonJsonSerializerContext.ModuleMetadata.PackageMetadata
+                    );
+                    await writer.WriteAsync(json);
+                }
+
+                // Add Entity files
+                var entityModulePath = Path.Combine(_projectContext.EntityPath!, moduleName);
+                AddDirectoryToArchive(
+                    archive,
+                    entityModulePath,
+                    $"{ConstVal.EntityName}/{moduleName}"
+                );
+
+                // Add Module files
+                var modulePath = Path.Combine(_projectContext.ModulesPath!, moduleName);
+                AddDirectoryToArchive(archive, modulePath, $"{ConstVal.ModulesDir}/{moduleName}");
+
+                // Add service API files
+                var apiPath = Path.Combine(
+                    _projectContext.ServicesPath!,
+                    serviceName,
+                    apiDirectory,
+                    moduleName
+                );
+                if (Directory.Exists(apiPath))
+                {
+                    AddDirectoryToArchive(
+                        archive,
+                        apiPath,
+                        $"{apiDirectory}/{moduleName}"
+                    );
+                }
+
+                var demandPath = Path.Combine(_projectContext.ServicesPath!, serviceName, ConstVal.ModuleDemandDir, moduleName);
+                AddDirectoryToArchive(archive, demandPath, $"{ConstVal.ModuleDemandDir}/{moduleName}");
+
+                if (frontendPath != null)
+                {
+                    var frontendModuleName = Path.GetFileName(frontendPath);
+                    AddDirectoryToArchive(
+                        archive,
+                        frontendPath,
+                        Path.Combine(ConstVal.FrontendDir, frontendModuleName)
+                    );
+
+                    var frontendSharePath = Path.Combine(
+                        Directory.GetParent(frontendPath)!.FullName,
+                        "share"
+                    );
+                    AddDirectoryToArchive(
+                        archive,
+                        frontendSharePath,
+                        Path.Combine(ConstVal.FrontendDir, "share")
+                    );
+
+                    var frontendMenus = await GetFrontendMenusAsync(frontendPath, frontendModuleName);
+                    if (frontendMenus != null)
+                    {
+                        var menusEntry = archive.CreateEntry(
+                            Path.Combine(ConstVal.FrontendDir, ConstVal.FrontendMenusFile).Replace("\\", "/")
+                        );
+                        await using var menusStream = menusEntry.Open();
+                        await JsonSerializer.SerializeAsync(
+                            menusStream,
+                            frontendMenus,
+                            ConstVal.DefaultJsonSerializerOptions
+                        );
+                    }
+                }
+
+                var packageJsonPath = frontendPath is null ? null : FindFrontendRoot(frontendPath);
+                var frontendProjectPath = packageJsonPath is null
+                    ? null
+                    : Path.GetDirectoryName(packageJsonPath);
+                ModuleLocalizationService.Pack(
+                    archive,
+                    _projectContext.SolutionPath!,
+                    moduleName,
+                    frontendProjectPath
+                );
+            }
+
+            File.Move(temporaryPackagePath, packagePath, overwrite: true);
         }
-
-        using (var archive = ZipFile.Open(packagePath, ZipArchiveMode.Create))
+        catch
         {
-            if (frontendPath != null)
+            if (File.Exists(temporaryPackagePath))
             {
-                metadata.Frontend = await GetFrontendTypeAsync(frontendPath);
+                File.Delete(temporaryPackagePath);
             }
 
-            // Add metadata
-            var metadataEntry = archive.CreateEntry("metadata.json");
-            using (var writer = new StreamWriter(metadataEntry.Open()))
-            {
-                var json = JsonSerializer.Serialize(
-                    metadata,
-                    PerigonJsonSerializerContext.ModuleMetadata.PackageMetadata
-                );
-                await writer.WriteAsync(json);
-            }
-
-            // Add Entity files
-            var entityModulePath = Path.Combine(_projectContext.EntityPath!, moduleName);
-            AddDirectoryToArchive(
-                archive,
-                entityModulePath,
-                $"{ConstVal.EntityName}/{moduleName}"
-            );
-
-            // Add Module files
-            var modulePath = Path.Combine(_projectContext.ModulesPath!, moduleName);
-            AddDirectoryToArchive(archive, modulePath, $"{ConstVal.ModulesDir}/{moduleName}");
-
-            // Add service API files
-            var apiPath = Path.Combine(
-                _projectContext.ServicesPath!,
-                serviceName,
-                apiDirectory,
-                moduleName
-            );
-            if (Directory.Exists(apiPath))
-            {
-                AddDirectoryToArchive(
-                    archive,
-                    apiPath,
-                    $"{apiDirectory}/{moduleName}"
-                );
-            }
-
-            var demandPath = Path.Combine(_projectContext.ServicesPath!, serviceName, ConstVal.ModuleDemandDir, moduleName);
-            AddDirectoryToArchive(archive, demandPath, $"{ConstVal.ModuleDemandDir}/{moduleName}");
-
-            if (frontendPath != null)
-            {
-                var frontendModuleName = Path.GetFileName(frontendPath);
-                AddDirectoryToArchive(
-                    archive,
-                    frontendPath,
-                    Path.Combine(ConstVal.FrontendDir, frontendModuleName)
-                );
-
-                var frontendSharePath = Path.Combine(
-                    Directory.GetParent(frontendPath)!.FullName,
-                    "share"
-                );
-                AddDirectoryToArchive(
-                    archive,
-                    frontendSharePath,
-                    Path.Combine(ConstVal.FrontendDir, "share")
-                );
-            }
+            throw;
         }
 
         OutputHelper.Success(_localizer.Get(Localizer.PackageCreated, packagePath));
@@ -518,6 +555,53 @@ public class ModulePackageService(
         }
 
         return packageNames.Contains("vue") ? "Vue" : "Else";
+    }
+
+    private static async Task<JsonElement[]?> GetFrontendMenusAsync(
+        string frontendPath,
+        string frontendModuleName
+    )
+    {
+        var packageJsonPath = FindFrontendRoot(frontendPath);
+        if (packageJsonPath == null)
+        {
+            return null;
+        }
+
+        var frontendRoot = Path.GetDirectoryName(packageJsonPath);
+        if (frontendRoot == null)
+        {
+            return null;
+        }
+
+        var menusPath = Path.Combine(frontendRoot, PathConst.FrontendMenusPath);
+        if (!File.Exists(menusPath))
+        {
+            return null;
+        }
+
+        await using var stream = File.OpenRead(menusPath);
+        using var menusDocument = await JsonDocument.ParseAsync(stream);
+        if (menusDocument.RootElement.ValueKind != JsonValueKind.Array)
+        {
+            throw new JsonException($"Frontend menu configuration must be a JSON array: {menusPath}");
+        }
+
+        var moduleMenus = menusDocument.RootElement
+            .EnumerateArray()
+            .Where(menu => HasAccessCode(menu, frontendModuleName))
+            .Select(menu => menu.Clone())
+            .ToArray();
+
+        return moduleMenus.Length == 0 ? null : moduleMenus;
+    }
+
+    private static bool HasAccessCode(JsonElement menu, string accessCode)
+    {
+        return menu.ValueKind == JsonValueKind.Object
+            && menu.TryGetProperty("accessCode", out var menuAccessCode)
+            && menuAccessCode.ValueKind == JsonValueKind.String
+            && string.Equals(menuAccessCode.GetString(), accessCode, StringComparison.OrdinalIgnoreCase);
     }
 
     private static string? FindFrontendRoot(string frontendPath)

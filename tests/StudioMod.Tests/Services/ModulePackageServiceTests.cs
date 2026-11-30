@@ -7,6 +7,7 @@ using Share.Models;
 using System.IO.Compression;
 using System.Reflection;
 using System.Text.Json;
+using System.Xml.Linq;
 using Xunit;
 
 namespace CoreMod.Tests.Services;
@@ -192,6 +193,125 @@ public class ModulePackageServiceTests
         );
 
         Assert.Equal(expectedFrontend, result.Metadata!.Frontend);
+    }
+
+    [Fact]
+    public async Task PackageAndExtract_ShouldInstallModuleLocalizationThroughServicePipeline()
+    {
+        using var source = LocalizationPackageFixture.CreateSource();
+        using var target = LocalizationPackageFixture.CreateTarget();
+        var packageService = new ModulePackageService(
+            source.Context,
+            CreateLocalizer(),
+            NullLogger<ModulePackageService>.Instance
+        );
+
+        string? packagePath = await packageService.PackageModuleAsync(
+            "CMSMod",
+            "AdminService",
+            source.FrontendModulePath
+        );
+
+        Assert.NotNull(packagePath);
+        using (var archive = ZipFile.OpenRead(packagePath!))
+        {
+            Assert.Contains(
+                "Localization/Backend/Localizer.en-US.resx",
+                archive.Entries.Select(entry => entry.FullName)
+            );
+            Assert.Contains(
+                "Localization/Backend/Localizer.zh-CN.resx",
+                archive.Entries.Select(entry => entry.FullName)
+            );
+            Assert.Contains(
+                "Localization/Frontend/en-US.json",
+                archive.Entries.Select(entry => entry.FullName)
+            );
+            Assert.DoesNotContain(
+                "System_SourceOnly",
+                ReadArchiveEntry(archive, "Localization/Backend/Localizer.en-US.resx")
+            );
+            using JsonDocument frontend = JsonDocument.Parse(
+                ReadArchiveEntry(archive, "Localization/Frontend/en-US.json")
+            );
+            Assert.True(frontend.RootElement.TryGetProperty("cms", out _));
+            Assert.False(frontend.RootElement.TryGetProperty("system", out _));
+        }
+
+        PackageMetadata? metadata = await ExtractPackageAsync(
+            target.Context,
+            packagePath!,
+            target.FrontendRoot
+        );
+
+        Assert.NotNull(metadata);
+        Assert.Equal("CMS_ArticleTitle", ReadResourceValue(target.GetBackendResource("en-US"), "CMS_ArticleTitle").Name);
+        Assert.Equal("CMS article", ReadResourceValue(target.GetBackendResource("en-US"), "CMS_ArticleTitle").Value);
+        Assert.Equal("系统宿主文案", ReadResourceValue(target.GetBackendResource("zh-CN"), "System_HostTitle").Value);
+        Assert.Equal(
+            "existing system module",
+            await File.ReadAllTextAsync(target.SystemModuleFile, TestContext.Current.CancellationToken)
+        );
+        Assert.True(File.Exists(Path.Combine(
+            target.Context.ServicesPath!,
+            "AdminService",
+            ConstVal.ControllersDir,
+            "CMSMod",
+            "Article.cs"
+        )));
+
+        using JsonDocument installedFrontend = JsonDocument.Parse(
+            await File.ReadAllTextAsync(target.GetFrontendResource("en-US"), TestContext.Current.CancellationToken)
+        );
+        Assert.Equal(
+            "CMS article",
+            installedFrontend.RootElement.GetProperty("cms").GetProperty("articleTitle").GetString()
+        );
+        Assert.Equal(
+            "existing system module",
+            installedFrontend.RootElement.GetProperty("system").GetProperty("title").GetString()
+        );
+    }
+
+    [Fact]
+    public async Task PackageModuleAsync_ShouldKeepExistingZipWhenLocalizationPackagingFails()
+    {
+        using var source = LocalizationPackageFixture.CreateSource();
+        var packageService = new ModulePackageService(
+            source.Context,
+            CreateLocalizer(),
+            NullLogger<ModulePackageService>.Instance
+        );
+
+        string? packagePath = await packageService.PackageModuleAsync(
+            "CMSMod",
+            "AdminService",
+            source.FrontendModulePath
+        );
+        Assert.NotNull(packagePath);
+        byte[] originalPackage = await File.ReadAllBytesAsync(
+            packagePath!,
+            TestContext.Current.CancellationToken
+        );
+
+        File.WriteAllText(
+            source.GetBackendResource("en-US"),
+            ResourceFile(
+                ("CMS_ArticleTitle", "first value"),
+                ("CMS_ArticleTitle", "duplicate value"))
+        );
+
+        string? failedPackagePath = await packageService.PackageModuleAsync(
+            "CMSMod",
+            "AdminService",
+            source.FrontendModulePath
+        );
+
+        Assert.Null(failedPackagePath);
+        Assert.Equal(
+            originalPackage,
+            await File.ReadAllBytesAsync(packagePath!, TestContext.Current.CancellationToken)
+        );
     }
 
     [Theory]
@@ -526,6 +646,65 @@ public class ModulePackageServiceTests
         return new Localizer(localizerMock.Object);
     }
 
+    private static async Task<PackageMetadata?> ExtractPackageAsync(
+        SolutionContext context,
+        string packagePath,
+        string frontendPath
+    )
+    {
+        var service = new ModuleInstallService(
+            context,
+            CreateLocalizer(),
+            NullLogger<ModuleInstallService>.Instance,
+            null!,
+            null!
+        );
+        var extractMethod = typeof(ModuleInstallService).GetMethod(
+            "ExtractPackageAsync",
+            BindingFlags.Instance | BindingFlags.NonPublic
+        );
+        Assert.NotNull(extractMethod);
+
+        var task = (Task<PackageMetadata?>)extractMethod!.Invoke(
+            service,
+            [packagePath, "AdminService", frontendPath, false]
+        )!;
+        return await task;
+    }
+
+    private static string ReadArchiveEntry(ZipArchive archive, string entryName)
+    {
+        ZipArchiveEntry entry = archive.GetEntry(entryName) ?? throw new InvalidOperationException(entryName);
+        using StreamReader reader = new(entry.Open());
+        return reader.ReadToEnd();
+    }
+
+    private static (string Name, string Value) ReadResourceValue(string path, string name)
+    {
+        XDocument document = XDocument.Load(path);
+        XElement data = document.Root!
+            .Elements("data")
+            .Single(element => string.Equals(
+                (string?)element.Attribute("name"),
+                name,
+                StringComparison.Ordinal
+            ));
+        return (name, data.Element("value")!.Value);
+    }
+
+    private static string ResourceFile(params (string Name, string Value)[] resources)
+    {
+        var root = new XElement(
+            "root",
+            resources.Select(resource => new XElement(
+                "data",
+                new XAttribute("name", resource.Name),
+                new XElement("value", resource.Value)
+            ))
+        );
+        return new XDocument(root).ToString();
+    }
+
     private static async Task WriteArchiveEntryAsync(ZipArchive archive, string entryName, string content)
     {
         var entry = archive.CreateEntry(entryName);
@@ -535,4 +714,178 @@ public class ModulePackageServiceTests
     }
 
     private sealed record PackageResult(PackageMetadata? Metadata, List<string> EntryNames);
+
+    private sealed class LocalizationPackageFixture : IDisposable
+    {
+        private LocalizationPackageFixture(bool source)
+        {
+            Root = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+            FrontendRoot = Path.Combine(Root, "frontend");
+            FrontendModulePath = Path.Combine(FrontendRoot, "features", "cms");
+            Context = new SolutionContext
+            {
+                SolutionPath = Root,
+                SharePath = Path.Combine(Root, PathConst.SharePath),
+                EntityPath = Path.Combine(Root, PathConst.EntityPath),
+                ModulesPath = Path.Combine(Root, PathConst.ModulesPath),
+                ServicesPath = Path.Combine(Root, PathConst.ServicesPath)
+            };
+
+            if (source)
+            {
+                CreateSourceFiles();
+            }
+            else
+            {
+                CreateTargetFiles();
+            }
+        }
+
+        public string Root
+        {
+            get;
+        }
+
+        public string FrontendRoot
+        {
+            get;
+        }
+
+        public string FrontendModulePath
+        {
+            get;
+        }
+
+        public SolutionContext Context
+        {
+            get;
+        }
+
+        public string SystemModuleFile => Path.Combine(
+            FrontendRoot,
+            PathConst.FrontendModulesPath,
+            "system",
+            "system.component.ts"
+        );
+
+        public static LocalizationPackageFixture CreateSource()
+        {
+            return new LocalizationPackageFixture(source: true);
+        }
+
+        public static LocalizationPackageFixture CreateTarget()
+        {
+            return new LocalizationPackageFixture(source: false);
+        }
+
+        public string GetBackendResource(string culture)
+        {
+            return Path.Combine(
+                Context.SharePath!,
+                $"Localizer.{culture}.resx"
+            );
+        }
+
+        public string GetFrontendResource(string culture)
+        {
+            return Path.Combine(
+                FrontendRoot,
+                "src",
+                "assets",
+                "i18n",
+                $"{culture}.json"
+            );
+        }
+
+        public void Dispose()
+        {
+            if (Directory.Exists(Root))
+            {
+                Directory.Delete(Root, recursive: true);
+            }
+        }
+
+        private void CreateSourceFiles()
+        {
+            Directory.CreateDirectory(Path.Combine(Context.ModulesPath!, "CMSMod"));
+            Directory.CreateDirectory(Path.Combine(Context.EntityPath!, "CMSMod"));
+            Directory.CreateDirectory(Path.Combine(Context.ServicesPath!, "AdminService", ConstVal.ControllersDir, "CMSMod"));
+            Directory.CreateDirectory(FrontendModulePath);
+            Directory.CreateDirectory(Path.Combine(FrontendRoot, "features", "share"));
+            Directory.CreateDirectory(Path.Combine(FrontendRoot, "src", "assets", "i18n"));
+            Directory.CreateDirectory(Context.SharePath!);
+
+            File.WriteAllText(
+                Path.Combine(Context.ModulesPath!, "CMSMod", ConstVal.ModuleExtensionFile),
+                "namespace CMSMod; [DisplayName(\"Perigon::CMSMod\")] public static class ModuleExtensions { }"
+            );
+            File.WriteAllText(
+                Path.Combine(Context.EntityPath!, "CMSMod", "ContentEntity.cs"),
+                "public class ContentEntity { }"
+            );
+            File.WriteAllText(
+                Path.Combine(Context.ServicesPath!, "AdminService", ConstVal.ControllersDir, "CMSMod", "Article.cs"),
+                "public class Article { }"
+            );
+            File.WriteAllText(
+                Path.Combine(FrontendModulePath, "cms.component.ts"),
+                "export class CmsComponent {}"
+            );
+            File.WriteAllText(
+                Path.Combine(FrontendRoot, ConstVal.NodeProjectFile),
+                "{\"dependencies\":{\"@angular/core\":\"20.0.0\"}}"
+            );
+            File.WriteAllText(
+                GetBackendResource("en-US"),
+                ResourceFile(
+                    ("CMS_ArticleTitle", "CMS article"),
+                    ("System_SourceOnly", "source system text"))
+            );
+            File.WriteAllText(
+                GetBackendResource("zh-CN"),
+                ResourceFile(
+                    ("CMS_ArticleTitle", "内容标题"),
+                    ("System_SourceOnly", "源系统文案"))
+            );
+            File.WriteAllText(
+                GetFrontendResource("en-US"),
+                "{\"cms\":{\"articleTitle\":\"CMS article\"},\"system\":{\"sourceOnly\":\"source system text\"}}"
+            );
+            File.WriteAllText(
+                GetFrontendResource("zh-CN"),
+                "{\"cms\":{\"articleTitle\":\"内容标题\"},\"system\":{\"sourceOnly\":\"源系统文案\"}}"
+            );
+        }
+
+        private void CreateTargetFiles()
+        {
+            Directory.CreateDirectory(Path.Combine(Context.ServicesPath!, "AdminService"));
+            Directory.CreateDirectory(Path.Combine(Context.EntityPath!, "CMSMod"));
+            Directory.CreateDirectory(Path.Combine(Context.ModulesPath!, "CMSMod"));
+            Directory.CreateDirectory(Path.Combine(FrontendRoot, PathConst.FrontendModulesPath, "system"));
+            Directory.CreateDirectory(Path.Combine(FrontendRoot, "src", "assets", "i18n"));
+            Directory.CreateDirectory(Context.SharePath!);
+            File.WriteAllText(SystemModuleFile, "existing system module");
+            File.WriteAllText(
+                Path.Combine(FrontendRoot, ConstVal.NodeProjectFile),
+                "{\"dependencies\":{\"@angular/core\":\"20.0.0\"}}"
+            );
+            File.WriteAllText(
+                GetBackendResource("en-US"),
+                ResourceFile(("System_HostTitle", "Host system text"))
+            );
+            File.WriteAllText(
+                GetBackendResource("zh-CN"),
+                ResourceFile(("System_HostTitle", "系统宿主文案"))
+            );
+            File.WriteAllText(
+                GetFrontendResource("en-US"),
+                "{\"system\":{\"title\":\"existing system module\"}}"
+            );
+            File.WriteAllText(
+                GetFrontendResource("zh-CN"),
+                "{\"system\":{\"title\":\"已有系统模块\"}}"
+            );
+        }
+    }
 }
